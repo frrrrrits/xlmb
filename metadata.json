@@ -1,0 +1,6 @@
+{
+  "name": "me-web",
+  "description": "Single-account telecom quota, store, idempotent decoy purchase, history, and Sentry monitor console.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
