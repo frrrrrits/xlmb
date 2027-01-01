@@ -71,6 +71,37 @@ export interface StoreFamily {
   options: StoreOption[];
 }
 
+export interface FamilyCodeEntry {
+  name: string;
+  family_code: string;
+  duplicate_index: number | null;
+  duplicate_total: number;
+}
+
+export interface FamilyLookupOption extends StoreOption {
+  variant_code: string;
+  order: number;
+  point: number;
+}
+
+export interface FamilyLookupVariant {
+  variant_code: string;
+  name: string;
+  options: FamilyLookupOption[];
+}
+
+export interface FamilyLookupResponse {
+  source: 'live' | 'sandbox';
+  family_code: string;
+  family_name: string;
+  family_type: string;
+  payment_for: string;
+  price_currency: 'Rp' | 'Poin';
+  is_enterprise: boolean;
+  migration_type: string;
+  variants: FamilyLookupVariant[];
+}
+
 export interface PurchaseQuote {
   quote_id: string;
   target: {
@@ -159,6 +190,25 @@ export interface SentrySample {
   total_remaining_mb: number;
   total_used_mb: number;
   quotas: QuotaBenefit[];
+}
+
+export interface SettingsExportData {
+  refresh_token: {
+    refresh_token: string;
+    access_token: string;
+    id_token: string;
+    subscriber_id: string;
+    number: string;
+    subscription_type: string;
+    user_agent: string;
+    ax_fp: string;
+    ax_device_id: string;
+    expires_at: number;
+    exported_at: string;
+  } | null;
+  env_json: Record<string, string>;
+  number: string | null;
+  upstream_mode: 'sandbox' | 'live';
 }
 
 export interface DeviceSettingsResponse {

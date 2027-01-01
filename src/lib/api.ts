@@ -1,15 +1,35 @@
-// Session Bearer token and CSRF token are held STRICTLY in JS memory (never localStorage/sessionStorage).
-let sessionToken: string | null = null;
-let csrfToken: string | null = null;
+const STORAGE_KEY_SESSION = 'meweb_session_token';
+const STORAGE_KEY_CSRF = 'meweb_csrf_token';
+
+let sessionToken: string | null =
+  typeof window !== 'undefined' ? localStorage.getItem(STORAGE_KEY_SESSION) : null;
+let csrfToken: string | null =
+  typeof window !== 'undefined' ? localStorage.getItem(STORAGE_KEY_CSRF) : null;
 
 export function setSessionCredentials(token: string | null, csrf: string | null) {
   sessionToken = token;
   csrfToken = csrf;
+  if (typeof window !== 'undefined') {
+    if (token) {
+      localStorage.setItem(STORAGE_KEY_SESSION, token);
+    } else {
+      localStorage.removeItem(STORAGE_KEY_SESSION);
+    }
+    if (csrf) {
+      localStorage.setItem(STORAGE_KEY_CSRF, csrf);
+    } else {
+      localStorage.removeItem(STORAGE_KEY_CSRF);
+    }
+  }
 }
 
 export function clearSessionCredentials() {
   sessionToken = null;
   csrfToken = null;
+  if (typeof window !== 'undefined') {
+    localStorage.removeItem(STORAGE_KEY_SESSION);
+    localStorage.removeItem(STORAGE_KEY_CSRF);
+  }
 }
 
 export function getAuthHeaders(): Record<string, string> {
@@ -65,6 +85,19 @@ export async function downloadSentryJsonl(): Promise<string> {
     throw new ApiError('Gagal mengekspor JSONL.', res.status);
   }
   return res.text();
+}
+
+export function downloadJsonFile(filename: string, data: unknown) {
+  const content = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
+  const blob = new Blob([content], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
 }
 
 export function formatRupiah(amount: number): string {

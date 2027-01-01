@@ -4,7 +4,7 @@ import { BuyView } from './components/BuyView';
 import { HistoryView } from './components/HistoryView';
 import { LoginView } from './components/LoginView';
 import { SettingsView, type SettingsSubTab } from './components/SettingsView';
-import { apiRequest, clearSessionCredentials } from './lib/api';
+import { ApiError, apiRequest, clearSessionCredentials } from './lib/api';
 import type {
   AccountProfile,
   ActivePackage,
@@ -40,17 +40,25 @@ export default function App() {
       setProfile(meRes);
       setPackages(pkgRes.packages);
       setPurchases(histRes.purchases);
-    } catch {
-      clearSessionCredentials();
-      await loadAuthState();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        clearSessionCredentials();
+        await loadAuthState();
+      }
     } finally {
       setLoadingData(false);
     }
   }, [loadAuthState]);
 
   useEffect(() => {
-    loadAuthState().catch(() => {});
-  }, [loadAuthState]);
+    loadAuthState()
+      .then((state) => {
+        if (state.state === 'Authenticated') {
+          return loadAccountData();
+        }
+      })
+      .catch(() => {});
+  }, [loadAuthState, loadAccountData]);
 
   async function handleAuthenticated() {
     const next = await loadAuthState();
@@ -63,6 +71,19 @@ export default function App() {
   async function handleLogout() {
     try {
       await apiRequest('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // clear locally even if request fails
+    }
+    clearSessionCredentials();
+    setProfile(null);
+    setPackages([]);
+    setPurchases([]);
+    await loadAuthState();
+  }
+
+  async function handleForgetAccount() {
+    try {
+      await apiRequest('/api/auth/forget-account', { method: 'POST' });
     } catch {
       // clear locally even if request fails
     }
@@ -186,6 +207,7 @@ export default function App() {
           <SettingsView
             initialTab={settingsSubTab}
             onLogout={handleLogout}
+            onForgetAccount={handleForgetAccount}
             onSessionInvalidated={handleSessionInvalidated}
           />
         )}

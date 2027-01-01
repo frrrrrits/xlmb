@@ -476,6 +476,10 @@ export function getDecryptedTokens(): {
   };
 }
 
+export function clearActiveWebSessions(): void {
+  db.prepare('DELETE FROM web_session').run();
+}
+
 export function clearSensitiveSessionData(): void {
   db.exec('BEGIN IMMEDIATE');
   try {

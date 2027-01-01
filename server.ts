@@ -18,6 +18,7 @@ import {
 import {
   DEFAULT_USER_AGENT,
   applyCardamomExtractionToRuntime,
+  clearActiveWebSessions,
   clearSensitiveSessionData,
   clearSentrySamples,
   createWebSession,
@@ -46,7 +47,7 @@ import {
   updateAccountBalance,
   upsertAccount,
 } from './server/db.ts';
-import { getRuntimeOverrideStatus } from './server/runtimeConfig.ts';
+import { getRuntimeConfig, getRuntimeOverrideStatus } from './server/runtimeConfig.ts';
 import {
   evaluateEnvMatches,
   extractCardamomFromFile,
@@ -56,11 +57,13 @@ import {
   parseCardamomConfigImport,
 } from './server/cardamom.ts';
 import { queryEndpoints } from './server/endpoints.ts';
+import { searchFamilyDirectory } from './server/familyDirectory.ts';
 import {
   executeLiveSettlement,
   fetchLiveAccountData,
   fetchLiveBillingHistory,
   fetchLiveFamily,
+  fetchLiveFamilyByCode,
   fetchLivePackages,
   fetchLiveStoreFamilies,
   fetchLiveStoreSegments,
@@ -80,6 +83,7 @@ import {
   getRefreshMetrics,
   getUpstreamMode,
   hasPendingOtp,
+  lookupSandboxFamilyByCode,
   refreshTokenSingleFlight,
   requestOtp,
   verifyOtpAndCreateAccount,
@@ -462,6 +466,12 @@ async function createApp() {
 
   api.post('/auth/logout', requireAuth, (_req, res) => {
     sentryWorker.stop(false);
+    clearActiveWebSessions();
+    res.json({ ok: true, state: AppState.Unauthenticated });
+  });
+
+  api.post('/auth/forget-account', requireAuth, (_req, res) => {
+    sentryWorker.stop(false);
     clearSensitiveSessionData();
     res.json({ ok: true, state: AppState.Unauthenticated });
   });
@@ -583,6 +593,47 @@ async function createApp() {
       return;
     }
     res.json({ family: fam, options: fam.options });
+  });
+
+  api.get('/store/family-directory', requireAuth, (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const entries = searchFamilyDirectory(q);
+    res.json({ total: entries.length, entries });
+  });
+
+  api.get('/store/family-lookup', requireAuth, async (req, res) => {
+    const familyCode = typeof req.query.family_code === 'string' ? req.query.family_code.trim() : '';
+    if (!familyCode) {
+      res.status(400).json({ error: 'Parameter family_code wajib diisi.' });
+      return;
+    }
+    const rawEnt = typeof req.query.is_enterprise === 'string' ? req.query.is_enterprise.trim().toLowerCase() : 'auto';
+    const isEnterprise = rawEnt === 'true' ? true : rawEnt === 'false' ? false : null;
+    const rawMt = typeof req.query.migration_type === 'string' ? req.query.migration_type.trim() : 'AUTO';
+    const migrationType = rawMt && rawMt !== 'AUTO' ? rawMt : null;
+
+    if (getUpstreamMode() === 'live') {
+      try {
+        const idToken = await getFreshIdToken();
+        const result = await fetchLiveFamilyByCode(idToken, familyCode, {
+          isEnterprise,
+          migrationType,
+        });
+        res.json(result);
+      } catch (err) {
+        res.status(502).json({
+          error: err instanceof Error ? err.message : 'Gagal memuat paket berdasarkan family_code dari upstream.',
+        });
+      }
+      return;
+    }
+
+    res.json(
+      lookupSandboxFamilyByCode(familyCode, {
+        isEnterprise,
+        migrationType,
+      })
+    );
   });
 
   api.get('/billing/history', requireAuth, async (_req, res) => {
@@ -946,16 +997,121 @@ async function createApp() {
       path: '/api/v8/packages/quota-details',
       userAgent: device.user_agent,
     });
+
     res.json({
       ax_fp_plaintext_shape: fpDemo.plaintextShape,
-      ax_fp_base64_preview: `${fpDemo.axFp.slice(0, 32)}…`,
+      ax_fp_base64_preview: `${fpDemo.axFp.slice(0, 16)}...`,
       ax_device_id_md5: fpDemo.axDeviceId,
-      xdata_envelope_preview: `${envelope.xdata.slice(0, 32)}…`,
+      xdata_envelope_preview: `${envelope.xdata.slice(0, 32)}...`,
       xtime,
-      x_signature_preview: sig,
+      x_signature_preview: `${sig.slice(0, 32)}... (128-hex HMAC-SHA512)`,
       header_keys: Object.keys(sampleHeaders),
-      x_version_app: sampleHeaders['x-version-app'],
+      x_version_app: sampleHeaders['x-version-app'] || '8.9.0',
     });
+  });
+
+  api.get('/settings/export/data', requireAuth, (_req, res) => {
+    const tokens = getDecryptedTokens();
+    const account = getAccount();
+    const device = getActiveDevice();
+
+    const refreshTokenData =
+      tokens && account
+        ? {
+            refresh_token: tokens.refreshToken,
+            access_token: tokens.accessToken,
+            id_token: tokens.idToken,
+            subscriber_id: account.subscriber_id,
+            number: account.number,
+            subscription_type: account.subscription_type,
+            user_agent: device.user_agent,
+            ax_fp: device.ax_fp,
+            ax_device_id: device.ax_device_id,
+            expires_at: tokens.expiresAt,
+            exported_at: new Date().toISOString(),
+          }
+        : null;
+
+    const keys = [
+      'BASE_API_URL',
+      'BASE_CIAM_URL',
+      'BASIC_AUTH',
+      'AX_FP_KEY',
+      'UA',
+      'API_KEY',
+      'ENCRYPTED_FIELD_KEY',
+      'XDATA_KEY',
+      'AX_API_SIG_KEY',
+      'X_API_BASE_SECRET',
+      'CIRCLE_MSISDN_KEY',
+    ] as const;
+
+    const envObject: Record<string, string> = {};
+    for (const key of keys) {
+      envObject[key] = getRuntimeConfig(key) || '';
+    }
+
+    res.json({
+      refresh_token: refreshTokenData,
+      env_json: envObject,
+      number: account?.number ?? null,
+      upstream_mode: getUpstreamMode(),
+    });
+  });
+
+  api.get('/settings/export/refresh-token', requireAuth, (_req, res) => {
+    const tokens = getDecryptedTokens();
+    const account = getAccount();
+    const device = getActiveDevice();
+
+    if (!tokens || !account) {
+      res.status(404).json({ error: 'Tidak ada refresh token tersimpan untuk diekspor.' });
+      return;
+    }
+
+    const exportData = {
+      refresh_token: tokens.refreshToken,
+      access_token: tokens.accessToken,
+      id_token: tokens.idToken,
+      subscriber_id: account.subscriber_id,
+      number: account.number,
+      subscription_type: account.subscription_type,
+      user_agent: device.user_agent,
+      ax_fp: device.ax_fp,
+      ax_device_id: device.ax_device_id,
+      expires_at: tokens.expiresAt,
+      exported_at: new Date().toISOString(),
+    };
+
+    const filename = `refresh_token_${account.number || 'account'}.json`;
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(JSON.stringify(exportData, null, 2));
+  });
+
+  api.get('/settings/export/env-json', requireAuth, (_req, res) => {
+    const keys = [
+      'BASE_API_URL',
+      'BASE_CIAM_URL',
+      'BASIC_AUTH',
+      'AX_FP_KEY',
+      'UA',
+      'API_KEY',
+      'ENCRYPTED_FIELD_KEY',
+      'XDATA_KEY',
+      'AX_API_SIG_KEY',
+      'X_API_BASE_SECRET',
+      'CIRCLE_MSISDN_KEY',
+    ] as const;
+
+    const envObject: Record<string, string> = {};
+    for (const key of keys) {
+      envObject[key] = getRuntimeConfig(key) || '';
+    }
+
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="env.json"');
+    res.send(JSON.stringify(envObject, null, 2));
   });
 
   // Endpoint catalog parsed from real api_endpoints_ebcfd840.csv (523 rows)

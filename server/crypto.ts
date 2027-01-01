@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { getRuntimeConfig } from './runtimeConfig.ts';
 
-// Ephemeral CSPRNG key fallback for sandbox/local dev if TOKEN_ENC_KEY is not set.
-// Never log or expose encryption keys.
+// Ephemeral CSPRNG key fallback for sandbox/local dev if neither TOKEN_ENC_KEY nor disk file is accessible.
 const EPHEMERAL_TOKEN_KEY = crypto.randomBytes(32);
 
 function deriveKey(raw: string | undefined, length: 16 | 32, fallback: Buffer): Buffer {
@@ -18,8 +19,41 @@ const EPHEMERAL_SIG_SECRET = crypto.randomBytes(32);
 const EPHEMERAL_CIAM_SIG_KEY = crypto.randomBytes(32);
 const EPHEMERAL_FIELD_KEY = crypto.randomBytes(16);
 
+let cachedTokenEncKey: Buffer | null = null;
+
+function getPersistentTokenKey(): Buffer {
+  if (process.env.TOKEN_ENC_KEY && process.env.TOKEN_ENC_KEY.trim().length > 0) {
+    return deriveKey(process.env.TOKEN_ENC_KEY, 32, EPHEMERAL_TOKEN_KEY);
+  }
+
+  const keyPath = path.resolve(process.cwd(), 'data', '.token_master.key');
+  try {
+    if (fs.existsSync(keyPath)) {
+      const data = fs.readFileSync(keyPath);
+      if (data.length === 32) return data;
+      if (data.length === 64) {
+        const parsed = Buffer.from(data.toString('ascii').trim(), 'hex');
+        if (parsed.length === 32) return parsed;
+      }
+    }
+    const newKey = crypto.randomBytes(32);
+    try {
+      fs.mkdirSync(path.dirname(keyPath), { recursive: true });
+      fs.writeFileSync(keyPath, newKey);
+    } catch {
+      // ignore disk write error if restricted
+    }
+    return newKey;
+  } catch {
+    return EPHEMERAL_TOKEN_KEY;
+  }
+}
+
 function getTokenEncKey(): Buffer {
-  return deriveKey(process.env.TOKEN_ENC_KEY, 32, EPHEMERAL_TOKEN_KEY);
+  if (!cachedTokenEncKey) {
+    cachedTokenEncKey = getPersistentTokenKey();
+  }
+  return cachedTokenEncKey;
 }
 
 function getAxFpKey(): Buffer {

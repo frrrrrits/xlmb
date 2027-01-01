@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
+  Check,
+  Copy,
   Download,
+  FileJson,
   LogOut,
   Play,
   RefreshCw,
@@ -12,6 +15,7 @@ import {
 } from 'lucide-react';
 import {
   apiRequest,
+  downloadJsonFile,
   downloadSentryJsonl,
   formatDateTime,
   formatMbToGb,
@@ -21,6 +25,7 @@ import type {
   EndpointsResponse,
   SentrySample,
   SentryStatus,
+  SettingsExportData,
 } from '../types';
 
 export type SettingsSubTab = 'device' | 'sentry' | 'endpoints';
@@ -28,6 +33,7 @@ export type SettingsSubTab = 'device' | 'sentry' | 'endpoints';
 interface SettingsViewProps {
   initialTab?: SettingsSubTab;
   onLogout: () => Promise<void>;
+  onForgetAccount?: () => Promise<void>;
   onSessionInvalidated: () => Promise<void>;
 }
 
@@ -174,6 +180,7 @@ function SentryChart({ samples }: { samples: SentrySample[] }) {
 export function SettingsView({
   initialTab = 'device',
   onLogout,
+  onForgetAccount,
   onSessionInvalidated,
 }: SettingsViewProps) {
   const [subTab, setSubTab] = useState<SettingsSubTab>(initialTab);
@@ -184,6 +191,9 @@ export function SettingsView({
 
   const [deviceData, setDeviceData] = useState<DeviceSettingsResponse | null>(null);
   const [vector, setVector] = useState<CryptoVector | null>(null);
+  const [exportData, setExportData] = useState<SettingsExportData | null>(null);
+  const [copiedRefresh, setCopiedRefresh] = useState(false);
+  const [copiedEnv, setCopiedEnv] = useState(false);
   const [refreshTestResult, setRefreshTestResult] = useState<{
     parallel_requests: number;
     refreshes_executed: number;
@@ -206,16 +216,51 @@ export function SettingsView({
 
   const loadDevice = useCallback(async () => {
     try {
-      const [dev, vec] = await Promise.all([
+      const [dev, vec, exp] = await Promise.all([
         apiRequest<DeviceSettingsResponse>('/api/settings/device'),
         apiRequest<CryptoVector>('/api/settings/crypto-vector'),
+        apiRequest<SettingsExportData>('/api/settings/export/data'),
       ]);
       setDeviceData(dev);
       setVector(vec);
+      setExportData(exp);
     } catch {
       // handled gracefully
     }
   }, []);
+
+  function handleDownloadRefreshToken() {
+    if (!exportData?.refresh_token) return;
+    const num = exportData.number || 'account';
+    downloadJsonFile(`refresh_token_${num}.json`, exportData.refresh_token);
+  }
+
+  function handleCopyRefreshToken() {
+    if (!exportData?.refresh_token) return;
+    navigator.clipboard
+      .writeText(JSON.stringify(exportData.refresh_token, null, 2))
+      .then(() => {
+        setCopiedRefresh(true);
+        setTimeout(() => setCopiedRefresh(false), 2000);
+      })
+      .catch(() => {});
+  }
+
+  function handleDownloadEnvJson() {
+    if (!exportData?.env_json) return;
+    downloadJsonFile('env.json', exportData.env_json);
+  }
+
+  function handleCopyEnvJson() {
+    if (!exportData?.env_json) return;
+    navigator.clipboard
+      .writeText(JSON.stringify(exportData.env_json, null, 2))
+      .then(() => {
+        setCopiedEnv(true);
+        setTimeout(() => setCopiedEnv(false), 2000);
+      })
+      .catch(() => {});
+  }
 
   const loadSentry = useCallback(async () => {
     try {
@@ -532,6 +577,120 @@ export function SettingsView({
               )}
             </section>
 
+            {/* Ekspor Kredensial & Konfigurasi */}
+            <section className="chrome-panel rounded-md p-6 space-y-4">
+              <div className="border-b border-[#d0d8e4]/10 pb-3.5">
+                <h2 className="text-base font-semibold text-[#f1f4f8]">
+                  Ekspor Sesi & Konfigurasi
+                </h2>
+                <p className="mt-1 text-xs text-[#8d97a6]">
+                  Unduh atau salin berkas JSON kredensial sesi dan variabel lingkungan untuk backup, Cardamom, atau integrasi me-cli.
+                </p>
+              </div>
+
+              <div className="space-y-3.5">
+                {/* refresh_token.json export box */}
+                <div className="chrome-sub rounded-md p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <FileJson className="w-4 h-4 text-[#d8dee6]" />
+                      <span className="text-sm font-semibold text-[#eef1f5]">refresh_token.json</span>
+                    </div>
+                    <span
+                      className={`text-xs font-mono tabular-nums ${
+                        exportData?.refresh_token ? 'text-emerald-400' : 'text-[#8d97a6]'
+                      }`}
+                    >
+                      {exportData?.refresh_token ? 'Sesi Aktif Tersimpan' : 'Belum Ada Sesi'}
+                    </span>
+                  </div>
+
+                  <p className="text-xs text-[#8d97a6] leading-relaxed">
+                    Berisi <span className="font-mono text-[#d8dee6]">refresh_token</span>, MSISDN, <span className="font-mono text-[#d8dee6]">subscriber_id</span>, User-Agent, dan <span className="font-mono text-[#d8dee6]">ax.fp</span> tersimpan untuk login otomatis.
+                  </p>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={!exportData?.refresh_token}
+                      onClick={handleDownloadRefreshToken}
+                      className="h-8 px-3 inline-flex items-center gap-1.5 rounded-sm chrome-btn-secondary text-xs font-medium disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                    >
+                      <Download className="w-3.5 h-3.5 text-[#d8dee6]" />
+                      Unduh refresh_token.json
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!exportData?.refresh_token}
+                      onClick={handleCopyRefreshToken}
+                      className="h-8 px-3 inline-flex items-center gap-1.5 rounded-sm chrome-sub text-xs font-medium text-[#c5ced9] hover:text-white border border-[#d0d8e4]/15 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                    >
+                      {copiedRefresh ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-emerald-400" />
+                          <span className="text-emerald-300">Tersalin!</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>Salin JSON</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                {/* env.json export box */}
+                <div className="chrome-sub rounded-md p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <FileJson className="w-4 h-4 text-[#d8dee6]" />
+                      <span className="text-sm font-semibold text-[#eef1f5]">env.json</span>
+                    </div>
+                    <span className="text-xs font-mono text-[#8d97a6]">
+                      {exportData?.env_json
+                        ? `${Object.values(exportData.env_json).filter((v) => Boolean(v && v.trim())).length}/11 Kunci Terisi`
+                        : '11 Kunci'}
+                    </span>
+                  </div>
+
+                  <p className="text-xs text-[#8d97a6] leading-relaxed">
+                    Berisi konfigurasi <span className="font-mono text-[#d8dee6]">BASE_API_URL</span>, <span className="font-mono text-[#d8dee6]">BASE_CIAM_URL</span>, <span className="font-mono text-[#d8dee6]">AX_FP_KEY</span>, dan kunci upstream yang sedang aktif di runtime.
+                  </p>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={!exportData?.env_json}
+                      onClick={handleDownloadEnvJson}
+                      className="h-8 px-3 inline-flex items-center gap-1.5 rounded-sm chrome-btn-secondary text-xs font-medium disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                    >
+                      <Download className="w-3.5 h-3.5 text-[#d8dee6]" />
+                      Unduh env.json
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!exportData?.env_json}
+                      onClick={handleCopyEnvJson}
+                      className="h-8 px-3 inline-flex items-center gap-1.5 rounded-sm chrome-sub text-xs font-medium text-[#c5ced9] hover:text-white border border-[#d0d8e4]/15 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                    >
+                      {copiedEnv ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-emerald-400" />
+                          <span className="text-emerald-300">Tersalin!</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>Salin env.json</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
             <section className="chrome-panel rounded-md p-6 space-y-4">
               <h2 className="text-base font-semibold text-[#f1f4f8] border-b border-[#d0d8e4]/10 pb-3.5">
                 Penyimpanan Lokal (SQLite)
@@ -564,14 +723,24 @@ export function SettingsView({
                 </div>
               </dl>
 
-              <button
-                type="button"
-                onClick={onLogout}
-                className="w-full h-10 inline-flex items-center justify-center gap-2 rounded-md border border-rose-400/35 bg-rose-500/10 text-sm font-medium text-rose-200 hover:bg-rose-500/18 transition-colors"
-              >
-                <LogOut className="w-4 h-4" />
-                Keluar & Hapus Token
-              </button>
+              <div className="space-y-2 pt-1">
+                <button
+                  type="button"
+                  onClick={onLogout}
+                  className="w-full h-10 inline-flex items-center justify-center gap-2 rounded-md chrome-btn-secondary text-sm font-medium transition-colors"
+                >
+                  <LogOut className="w-4 h-4 text-[#8d97a6]" />
+                  Keluar dari Sesi (Simpan Refresh Token)
+                </button>
+                <button
+                  type="button"
+                  onClick={onForgetAccount ?? onLogout}
+                  className="w-full h-9 inline-flex items-center justify-center gap-2 rounded-md border border-rose-400/30 bg-rose-500/10 text-xs font-medium text-rose-200 hover:bg-rose-500/20 transition-colors"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Hapus Akun & Token dari Perangkat
+                </button>
+              </div>
             </section>
           </div>
         </div>

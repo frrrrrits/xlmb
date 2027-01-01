@@ -1,8 +1,10 @@
-import { useEffect, useState } from 'react';
-import { CheckCircle2, Repeat, Search, ShieldCheck } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { CheckCircle2, FolderSearch, Repeat, Search, ShieldCheck } from 'lucide-react';
 import { apiRequest, formatRupiah } from '../lib/api';
 import type {
   AccountProfile,
+  FamilyCodeEntry,
+  FamilyLookupResponse,
   PurchaseQuote,
   PurchaseRecord,
   StoreFamily,
@@ -16,12 +18,29 @@ interface BuyViewProps {
   onOpenHistory: () => void;
 }
 
+type BrowseMode = 'catalog' | 'family_code';
+
 export function BuyView({ profile, onPurchased, onOpenHistory }: BuyViewProps) {
+  const [browseMode, setBrowseMode] = useState<BrowseMode>('catalog');
+
   const [segments, setSegments] = useState<StoreSegment[]>([]);
   const [activeSegment, setActiveSegment] = useState('ALL');
   const [query, setQuery] = useState('');
   const [families, setFamilies] = useState<StoreFamily[]>([]);
   const [loadingStore, setLoadingStore] = useState(true);
+
+  // Family Code Directory & Lookup state
+  const [directory, setDirectory] = useState<FamilyCodeEntry[]>([]);
+  const [directoryLoading, setDirectoryLoading] = useState(false);
+  const [directoryQuery, setDirectoryQuery] = useState('');
+  const [familyCodeInput, setFamilyCodeInput] = useState('');
+  const [enterpriseFilter, setEnterpriseFilter] = useState<'auto' | 'false' | 'true'>('auto');
+  const [migrationFilter, setMigrationFilter] = useState<
+    'AUTO' | 'NONE' | 'PRE_TO_PRIOH' | 'PRIOH_TO_PRIO' | 'PRIO_TO_PRIOH'
+  >('AUTO');
+  const [lookupLoading, setLookupLoading] = useState(false);
+  const [lookupError, setLookupError] = useState<string | null>(null);
+  const [lookupResult, setLookupResult] = useState<FamilyLookupResponse | null>(null);
 
   const [selectedOption, setSelectedOption] = useState<StoreOption | null>(null);
   const [useDecoy, setUseDecoy] = useState(true);
@@ -44,6 +63,37 @@ export function BuyView({ profile, onPurchased, onOpenHistory }: BuyViewProps) {
   }, []);
 
   useEffect(() => {
+    if (browseMode !== 'family_code' || directory.length > 0) return;
+    let cancelled = false;
+    setDirectoryLoading(true);
+    apiRequest<{ total: number; entries: FamilyCodeEntry[] }>('/api/store/family-directory')
+      .then((res) => {
+        if (!cancelled) setDirectory(res.entries);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setLookupError(err instanceof Error ? err.message : 'Gagal memuat daftar family code.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setDirectoryLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [browseMode, directory.length]);
+
+  const filteredDirectory = useMemo(() => {
+    const q = directoryQuery.trim().toLowerCase();
+    if (!q) return directory;
+    return directory.filter(
+      (item) =>
+        item.name.toLowerCase().includes(q) || item.family_code.toLowerCase().includes(q)
+    );
+  }, [directory, directoryQuery]);
+
+  useEffect(() => {
+    if (browseMode !== 'catalog') return;
     let cancelled = false;
     setLoadingStore(true);
     const params = new URLSearchParams();
@@ -67,7 +117,42 @@ export function BuyView({ profile, onPurchased, onOpenHistory }: BuyViewProps) {
     return () => {
       cancelled = true;
     };
-  }, [activeSegment, query]);
+  }, [browseMode, activeSegment, query]);
+
+  async function handleLookupFamily(codeOverride?: string) {
+    const targetCode = (codeOverride ?? familyCodeInput).trim();
+    if (!targetCode) {
+      setLookupError('Masukkan atau pilih family code terlebih dahulu.');
+      return;
+    }
+    if (codeOverride !== undefined) {
+      setFamilyCodeInput(targetCode);
+    }
+    setLookupLoading(true);
+    setLookupError(null);
+    try {
+      const params = new URLSearchParams({
+        family_code: targetCode,
+        is_enterprise: enterpriseFilter,
+        migration_type: migrationFilter,
+      });
+      const res = await apiRequest<FamilyLookupResponse>(
+        `/api/store/family-lookup?${params.toString()}`
+      );
+      setLookupResult(res);
+      const firstOpt = res.variants[0]?.options[0];
+      if (firstOpt) {
+        setSelectedOption(firstOpt);
+      }
+    } catch (err) {
+      setLookupResult(null);
+      setLookupError(
+        err instanceof Error ? err.message : 'Gagal memuat opsi paket untuk family code ini.'
+      );
+    } finally {
+      setLookupLoading(false);
+    }
+  }
 
   useEffect(() => {
     if (!selectedOption) {
@@ -132,10 +217,10 @@ export function BuyView({ profile, onPurchased, onOpenHistory }: BuyViewProps) {
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-[#f4f6f9]">Beli Paket</h1>
           <p className="mt-1 text-sm text-[#8d97a6]">
-            Pilih paket, verifikasi quote target + decoy, lalu commit dengan kunci idempoten.
+            Pilih paket dari katalog segmen atau direktori family code, verifikasi quote + decoy, lalu commit idempoten.
           </p>
         </div>
-        <div className="text-sm text-[#8d97a6] font-mono tabular-nums">
+        <div className="text-sm text-[#8d97a6] font-mono tabular-nums whitespace-nowrap shrink-0">
           Saldo tersedia:{' '}
           <span className="font-semibold text-[#eef1f5]">
             {profile ? formatRupiah(profile.balance) : '—'}
@@ -143,100 +228,386 @@ export function BuyView({ profile, onPurchased, onOpenHistory }: BuyViewProps) {
         </div>
       </div>
 
-      {/* Filter toolbar */}
-      <div className="flex flex-col md:flex-row gap-3 items-stretch md:items-center justify-between">
-        <div className="flex items-center gap-1 p-1 chrome-sub rounded-md overflow-x-auto">
-          {segments.map((seg) => (
+      {/* Mode Switcher + Filter Toolbar */}
+      <div className="flex flex-col lg:flex-row gap-3 items-stretch lg:items-center justify-between">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-1 p-1 chrome-sub rounded-md">
             <button
-              key={seg.segment_code}
               type="button"
-              onClick={() => setActiveSegment(seg.segment_code)}
+              onClick={() => setBrowseMode('catalog')}
               className={`px-3 py-1.5 text-xs font-medium rounded-sm transition-colors whitespace-nowrap shrink-0 ${
-                activeSegment === seg.segment_code
+                browseMode === 'catalog'
                   ? 'bg-[#2a303b] text-[#f1f4f8] border border-[#d0d8e4]/20'
                   : 'text-[#8d97a6] border border-transparent hover:text-[#e6eaf0]'
               }`}
             >
-              {seg.name}
+              Katalog Segmen
             </button>
-          ))}
+            <button
+              type="button"
+              onClick={() => setBrowseMode('family_code')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-sm transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
+                browseMode === 'family_code'
+                  ? 'bg-[#2a303b] text-[#f1f4f8] border border-[#d0d8e4]/20'
+                  : 'text-[#8d97a6] border border-transparent hover:text-[#e6eaf0]'
+              }`}
+            >
+              <FolderSearch className="w-3.5 h-3.5" />
+              <span>Family Code</span>
+            </button>
+          </div>
+
+          {browseMode === 'catalog' && (
+            <div className="flex items-center gap-1 p-1 chrome-sub rounded-md overflow-x-auto">
+              {segments.map((seg) => (
+                <button
+                  key={seg.segment_code}
+                  type="button"
+                  onClick={() => setActiveSegment(seg.segment_code)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-sm transition-colors whitespace-nowrap shrink-0 ${
+                    activeSegment === seg.segment_code
+                      ? 'bg-[#2a303b] text-[#f1f4f8] border border-[#d0d8e4]/20'
+                      : 'text-[#8d97a6] border border-transparent hover:text-[#e6eaf0]'
+                  }`}
+                >
+                  {seg.name}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
-        <div className="relative md:w-72">
-          <Search className="w-4 h-4 text-[#6d7785] absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Cari family atau kode opsi..."
-            className="w-full h-9 pl-9 pr-3 rounded-md chrome-input text-sm placeholder:text-[#6d7785]"
-          />
-        </div>
+        {browseMode === 'catalog' ? (
+          <div className="relative lg:w-72">
+            <Search className="w-4 h-4 text-[#6d7785] absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Cari family atau kode opsi..."
+              className="w-full h-9 pl-9 pr-3 rounded-md chrome-input text-sm placeholder:text-[#6d7785]"
+            />
+          </div>
+        ) : (
+          <div className="text-xs text-[#8d97a6] font-mono tabular-nums whitespace-nowrap">
+            {directory.length > 0
+              ? `${filteredDirectory.length} dari ${directory.length} kode family`
+              : 'Memuat direktori family...'}
+          </div>
+        )}
       </div>
 
-      {/* Split catalog + quote confirmation */}
+      {/* Split catalog / family lookup + quote confirmation */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         <div className="lg:col-span-7 space-y-5">
-          {loadingStore ? (
-            <div className="space-y-4 animate-pulse">
-              <div className="h-36 rounded-md chrome-panel" />
-              <div className="h-36 rounded-md chrome-panel" />
-            </div>
-          ) : families.length === 0 ? (
-            <div className="chrome-panel rounded-md p-10 text-center text-sm text-[#6d7785]">
-              Tidak ada paket yang cocok dengan pencarian Anda.
-            </div>
-          ) : (
-            families.map((fam) => (
-              <section key={fam.family_code} className="chrome-panel rounded-md overflow-hidden">
-                <div className="px-5 py-4 border-b border-[#d0d8e4]/10 bg-[#11141a]/80">
-                  <div className="flex items-baseline justify-between gap-4">
-                    <h2 className="text-base font-semibold text-[#eef1f5]">{fam.name}</h2>
-                    <span className="text-xs font-mono text-[#6d7785]">{fam.family_code}</span>
+          {browseMode === 'catalog' ? (
+            loadingStore ? (
+              <div className="space-y-4 animate-pulse">
+                <div className="h-36 rounded-md chrome-panel" />
+                <div className="h-36 rounded-md chrome-panel" />
+              </div>
+            ) : families.length === 0 ? (
+              <div className="chrome-panel rounded-md p-10 text-center text-sm text-[#6d7785]">
+                Tidak ada paket yang cocok dengan pencarian Anda.
+              </div>
+            ) : (
+              families.map((fam) => (
+                <section key={fam.family_code} className="chrome-panel rounded-md overflow-hidden">
+                  <div className="px-5 py-4 border-b border-[#d0d8e4]/10 bg-[#11141a]/80">
+                    <div className="flex items-baseline justify-between gap-4">
+                      <h2 className="text-base font-semibold text-[#eef1f5]">{fam.name}</h2>
+                      <span className="text-xs font-mono text-[#6d7785]">{fam.family_code}</span>
+                    </div>
+                    <p className="mt-1 text-xs text-[#8d97a6]">{fam.tagline}</p>
                   </div>
-                  <p className="mt-1 text-xs text-[#8d97a6]">{fam.tagline}</p>
+
+                  <div className="divide-y divide-[#d0d8e4]/8">
+                    {fam.options.map((opt) => {
+                      const selected = selectedOption?.option_code === opt.option_code;
+                      return (
+                        <button
+                          key={opt.option_code}
+                          type="button"
+                          onClick={() => setSelectedOption(opt)}
+                          className={`w-full px-5 py-4 text-left flex items-center justify-between gap-4 transition-colors ${
+                            selected ? 'bg-[#d8dee6]/10' : 'hover:bg-[#d8dee6]/4'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 text-sm font-medium text-[#e6eaf0]">
+                              <span>{opt.name}</span>
+                              <span aria-hidden="true" className="text-[#525b68]">·</span>
+                              <span className="text-xs font-normal text-[#8d97a6]">{opt.variant}</span>
+                            </div>
+                            <div className="mt-1 text-xs text-[#6d7785] flex flex-wrap items-center gap-x-2">
+                              <span>{opt.quota_label}</span>
+                              <span aria-hidden="true">·</span>
+                              <span>{opt.validity_days} hari</span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono text-[#98a2b0]">{opt.option_code}</span>
+                            </div>
+                          </div>
+                          <div className="text-right shrink-0">
+                            <div className="text-sm font-semibold font-mono tabular-nums text-[#f1f4f8]">
+                              {formatRupiah(opt.price)}
+                            </div>
+                            <div className={`text-xs font-medium mt-0.5 ${selected ? 'text-[#f1f4f8]' : 'text-[#6d7785]'}`}>
+                              {selected ? 'Terpilih' : 'Pilih'}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+              ))
+            )
+          ) : (
+            <div className="space-y-5">
+              {/* Direct Family Code Input + Lookup Parameters */}
+              <section className="chrome-panel rounded-md p-5 space-y-4">
+                <div>
+                  <h2 className="text-base font-semibold text-[#eef1f5]">
+                    Cari & Muat Paket via Family Code
+                  </h2>
+                  <p className="mt-1 text-xs text-[#8d97a6]">
+                    Pilih dari 249 family code terindeks atau tempel UUID family code kustom secara langsung.
+                  </p>
                 </div>
 
-                <div className="divide-y divide-[#d0d8e4]/8">
-                  {fam.options.map((opt) => {
-                    const selected = selectedOption?.option_code === opt.option_code;
-                    return (
-                      <button
-                        key={opt.option_code}
-                        type="button"
-                        onClick={() => setSelectedOption(opt)}
-                        className={`w-full px-5 py-4 text-left flex items-center justify-between gap-4 transition-colors ${
-                          selected ? 'bg-[#d8dee6]/10' : 'hover:bg-[#d8dee6]/4'
-                        }`}
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleLookupFamily();
+                  }}
+                  className="space-y-3"
+                >
+                  <div className="flex flex-col sm:flex-row gap-2.5">
+                    <input
+                      type="text"
+                      value={familyCodeInput}
+                      onChange={(e) => setFamilyCodeInput(e.target.value)}
+                      placeholder="Tempel UUID family_code (contoh: 6e469cb2-443d-402f-ba77-681b032ead6a)"
+                      className="flex-1 h-10 px-3 rounded-md chrome-input text-sm font-mono placeholder:font-sans placeholder:text-[#6d7785]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={lookupLoading || !familyCodeInput.trim()}
+                      className="h-10 px-5 rounded-md chrome-btn-primary text-sm font-semibold whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                    >
+                      {lookupLoading ? 'Memuat...' : 'Muat Opsi'}
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                    <label className="block space-y-1">
+                      <span className="text-xs text-[#8d97a6]">Tipe Enterprise</span>
+                      <select
+                        value={enterpriseFilter}
+                        onChange={(e) =>
+                          setEnterpriseFilter(e.target.value as 'auto' | 'false' | 'true')
+                        }
+                        className="w-full h-9 px-3 rounded-md chrome-input text-xs"
                       >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2 text-sm font-medium text-[#e6eaf0]">
-                            <span>{opt.name}</span>
-                            <span aria-hidden="true" className="text-[#525b68]">·</span>
-                            <span className="text-xs font-normal text-[#8d97a6]">{opt.variant}</span>
-                          </div>
-                          <div className="mt-1 text-xs text-[#6d7785] flex flex-wrap items-center gap-x-2">
-                            <span>{opt.quota_label}</span>
-                            <span aria-hidden="true">·</span>
-                            <span>{opt.validity_days} hari</span>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-mono text-[#98a2b0]">{opt.option_code}</span>
-                          </div>
-                        </div>
-                        <div className="text-right shrink-0">
-                          <div className="text-sm font-semibold font-mono tabular-nums text-[#f1f4f8]">
-                            {formatRupiah(opt.price)}
-                          </div>
-                          <div className={`text-xs font-medium mt-0.5 ${selected ? 'text-[#f1f4f8]' : 'text-[#6d7785]'}`}>
-                            {selected ? 'Terpilih' : 'Pilih'}
-                          </div>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
+                        <option value="auto">Otomatis (Reguler lalu Enterprise)</option>
+                        <option value="false">Reguler (is_enterprise = false)</option>
+                        <option value="true">Enterprise / BIZ (is_enterprise = true)</option>
+                      </select>
+                    </label>
+
+                    <label className="block space-y-1">
+                      <span className="text-xs text-[#8d97a6]">Tipe Migrasi</span>
+                      <select
+                        value={migrationFilter}
+                        onChange={(e) =>
+                          setMigrationFilter(
+                            e.target.value as
+                              | 'AUTO'
+                              | 'NONE'
+                              | 'PRE_TO_PRIOH'
+                              | 'PRIOH_TO_PRIO'
+                              | 'PRIO_TO_PRIOH'
+                          )
+                        }
+                        className="w-full h-9 px-3 rounded-md chrome-input text-xs font-mono"
+                      >
+                        <option value="AUTO">Otomatis (coba semua)</option>
+                        <option value="NONE">NONE</option>
+                        <option value="PRE_TO_PRIOH">PRE_TO_PRIOH</option>
+                        <option value="PRIOH_TO_PRIO">PRIOH_TO_PRIO</option>
+                        <option value="PRIO_TO_PRIOH">PRIO_TO_PRIOH</option>
+                      </select>
+                    </label>
+                  </div>
+                </form>
+
+                {lookupError && (
+                  <div className="rounded-md border border-rose-400/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200">
+                    {lookupError}
+                  </div>
+                )}
               </section>
-            ))
+
+              {/* Resolved Family Variants & Options */}
+              {lookupLoading ? (
+                <div className="h-44 rounded-md chrome-panel animate-pulse" />
+              ) : lookupResult ? (
+                <section className="chrome-panel rounded-md overflow-hidden">
+                  <div className="px-5 py-4 border-b border-[#d0d8e4]/10 bg-[#11141a]/80">
+                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                      <h2 className="text-base font-semibold text-[#eef1f5]">
+                        {lookupResult.family_name}
+                      </h2>
+                      <span className="text-xs font-mono text-[#98a2b0]">
+                        {lookupResult.family_code}
+                      </span>
+                    </div>
+                    <div className="mt-1.5 text-xs text-[#8d97a6] flex flex-wrap items-center gap-x-2">
+                      <span>{lookupResult.source === 'live' ? 'Live Upstream' : 'Sandbox Simulasi'}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{lookupResult.family_type}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>payment_for: {lookupResult.payment_for}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>enterprise: {lookupResult.is_enterprise ? 'ya' : 'tidak'}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono">{lookupResult.migration_type}</span>
+                    </div>
+                  </div>
+
+                  {lookupResult.variants.length === 0 ? (
+                    <div className="p-8 text-center text-sm text-[#6d7785]">
+                      Family ditemukan namun belum memiliki varian/opsi paket aktif untuk akun ini.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-[#d0d8e4]/12">
+                      {lookupResult.variants.map((variant) => (
+                        <div key={variant.variant_code || variant.name}>
+                          <div className="px-5 py-2.5 bg-[#0e1116]/80 flex items-center justify-between gap-3 text-xs">
+                            <span className="font-semibold text-[#d0d8e4]">{variant.name}</span>
+                            {variant.variant_code && (
+                              <span className="font-mono text-[#6d7785]">{variant.variant_code}</span>
+                            )}
+                          </div>
+                          <div className="divide-y divide-[#d0d8e4]/8">
+                            {variant.options.map((opt) => {
+                              const selected = selectedOption?.option_code === opt.option_code;
+                              return (
+                                <button
+                                  key={opt.option_code}
+                                  type="button"
+                                  onClick={() => setSelectedOption(opt)}
+                                  className={`w-full px-5 py-3.5 text-left flex items-center justify-between gap-4 transition-colors ${
+                                    selected ? 'bg-[#d8dee6]/10' : 'hover:bg-[#d8dee6]/4'
+                                  }`}
+                                >
+                                  <div className="min-w-0">
+                                    <div className="text-sm font-medium text-[#e6eaf0] truncate">
+                                      {opt.name}
+                                    </div>
+                                    <div className="mt-1 text-xs text-[#6d7785] flex flex-wrap items-center gap-x-2">
+                                      <span>{opt.quota_label}</span>
+                                      <span aria-hidden="true">·</span>
+                                      <span className="font-mono text-[#98a2b0]">{opt.option_code}</span>
+                                    </div>
+                                  </div>
+                                  <div className="text-right shrink-0">
+                                    <div className="text-sm font-semibold font-mono tabular-nums text-[#f1f4f8]">
+                                      {lookupResult.price_currency === 'Poin'
+                                        ? `${opt.price.toLocaleString('id-ID')} Poin`
+                                        : formatRupiah(opt.price)}
+                                    </div>
+                                    <div
+                                      className={`text-xs font-medium mt-0.5 ${
+                                        selected ? 'text-[#f1f4f8]' : 'text-[#6d7785]'
+                                      }`}
+                                    >
+                                      {selected ? 'Terpilih' : 'Pilih'}
+                                    </div>
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              ) : null}
+
+              {/* Indexed 249 Family Code Directory */}
+              <section className="chrome-panel rounded-md overflow-hidden">
+                <div className="px-5 py-4 border-b border-[#d0d8e4]/10 bg-[#11141a]/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-sm font-semibold text-[#eef1f5]">
+                      Direktori Family Code
+                    </h2>
+                    <p className="text-xs text-[#8d97a6]">
+                      Klik baris mana saja untuk memuat opsi paket dari kode family tersebut.
+                    </p>
+                  </div>
+                  <div className="relative sm:w-64">
+                    <Search className="w-3.5 h-3.5 text-[#6d7785] absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="search"
+                      value={directoryQuery}
+                      onChange={(e) => setDirectoryQuery(e.target.value)}
+                      placeholder="Filter nama atau UUID..."
+                      className="w-full h-8 pl-8 pr-3 rounded-md chrome-input text-xs placeholder:text-[#6d7785]"
+                    />
+                  </div>
+                </div>
+
+                {directoryLoading ? (
+                  <div className="p-8 text-center text-xs text-[#6d7785]">
+                    Memuat direktori family code...
+                  </div>
+                ) : filteredDirectory.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-[#6d7785]">
+                    Tidak ada entri yang cocok dengan filter "{directoryQuery}".
+                  </div>
+                ) : (
+                  <div className="max-h-96 overflow-y-auto divide-y divide-[#d0d8e4]/8">
+                    {filteredDirectory.map((entry) => {
+                      const active =
+                        familyCodeInput.trim().toLowerCase() === entry.family_code.toLowerCase();
+                      return (
+                        <button
+                          key={entry.family_code}
+                          type="button"
+                          onClick={() => void handleLookupFamily(entry.family_code)}
+                          className={`w-full px-5 py-3 text-left flex items-center justify-between gap-4 transition-colors ${
+                            active ? 'bg-[#d8dee6]/10' : 'hover:bg-[#d8dee6]/4'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="text-sm font-medium text-[#e6eaf0] truncate">
+                              {entry.name}
+                              {entry.duplicate_index ? (
+                                <span className="ml-2 text-xs font-normal text-[#8d97a6]">
+                                  · varian {entry.duplicate_index}/{entry.duplicate_total}
+                                </span>
+                              ) : null}
+                            </div>
+                            <div className="mt-0.5 text-xs font-mono tabular-nums text-[#7e8896] truncate">
+                              {entry.family_code}
+                            </div>
+                          </div>
+                          <span
+                            className={`text-xs font-medium shrink-0 ${
+                              active ? 'text-[#f1f4f8]' : 'text-[#8d97a6]'
+                            }`}
+                          >
+                            {active ? 'Dimuat' : 'Buka'}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            </div>
           )}
         </div>
 
@@ -273,7 +644,7 @@ export function BuyView({ profile, onPurchased, onOpenHistory }: BuyViewProps) {
                       key={v}
                       type="button"
                       onClick={() => setDecoyVariant(v)}
-                      className={`px-2.5 py-1 text-xs font-mono rounded-sm transition-colors ${
+                      className={`px-2.5 py-1 text-xs font-mono rounded-sm transition-colors whitespace-nowrap shrink-0 ${
                         decoyVariant === v
                           ? 'bg-[#2a303b] text-[#f1f4f8] border border-[#d0d8e4]/20 font-medium'
                           : 'text-[#8d97a6] border border-transparent hover:text-[#dce2ea]'

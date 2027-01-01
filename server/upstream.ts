@@ -17,10 +17,14 @@ import {
   requestLiveOtp,
   submitLiveOtp,
 } from './liveClient.ts';
+import { findFamilyDirectoryEntry } from './familyDirectory.ts';
 import { getRuntimeUpstreamMode } from './runtimeConfig.ts';
 import type {
   ActivePackage,
   BillingInvoice,
+  FamilyLookupOption,
+  FamilyLookupResponse,
+  FamilyLookupVariant,
   FamilyMember,
   QuotaBenefit,
   StoreFamily,
@@ -363,6 +367,8 @@ export const STORE_FAMILIES: StoreFamily[] = [
   },
 ];
 
+const sandboxFamilyOptionCache = new Map<string, StoreOption & { family_name: string }>();
+
 export function findStoreOption(optionCode: string): (StoreOption & { family_name: string }) | null {
   for (const fam of STORE_FAMILIES) {
     const found = fam.options.find((o) => o.option_code === optionCode);
@@ -370,7 +376,119 @@ export function findStoreOption(optionCode: string): (StoreOption & { family_nam
       return { ...found, family_name: fam.name };
     }
   }
-  return null;
+  return sandboxFamilyOptionCache.get(optionCode) ?? null;
+}
+
+export function lookupSandboxFamilyByCode(
+  familyCode: string,
+  options?: { isEnterprise?: boolean | null; migrationType?: string | null }
+): FamilyLookupResponse {
+  const cleanCode = familyCode.trim();
+  const builtIn = STORE_FAMILIES.find(
+    (f) => f.family_code.toLowerCase() === cleanCode.toLowerCase()
+  );
+  if (builtIn) {
+    return {
+      source: 'sandbox',
+      family_code: builtIn.family_code,
+      family_name: builtIn.name,
+      family_type: 'PREPAID',
+      payment_for: 'BUY_PACKAGE',
+      price_currency: 'Rp',
+      is_enterprise: Boolean(options?.isEnterprise),
+      migration_type:
+        options?.migrationType && options.migrationType !== 'AUTO' ? options.migrationType : 'NONE',
+      variants: [
+        {
+          variant_code: `VAR-${builtIn.segment_code}`,
+          name: builtIn.name,
+          options: builtIn.options.map((opt, idx) => ({
+            ...opt,
+            variant_code: `VAR-${builtIn.segment_code}`,
+            order: idx + 1,
+            point: Math.round(opt.price / 1000),
+          })),
+        },
+      ],
+    };
+  }
+
+  const entry = findFamilyDirectoryEntry(cleanCode);
+  const familyName = entry?.name || `Family ${cleanCode.slice(0, 8)}`;
+  const seed = crypto.createHash('sha256').update(cleanCode.toLowerCase()).digest();
+  const shortTag = cleanCode.replace(/[^a-z0-9]/gi, '').slice(0, 8).toUpperCase() || 'CUSTOM';
+  const isEnterprise =
+    typeof options?.isEnterprise === 'boolean'
+      ? options.isEnterprise
+      : /biz|office|infinet/i.test(familyName);
+  const migrationType =
+    options?.migrationType && options.migrationType !== 'AUTO' ? options.migrationType : 'NONE';
+
+  const basePrices = [
+    15000 + (seed[0] % 5) * 5000,
+    35000 + (seed[1] % 6) * 5000,
+    65000 + (seed[2] % 8) * 5000,
+  ];
+
+  const v1Code = `VAR-${shortTag}-REG`;
+  const v2Code = `VAR-${shortTag}-PLUS`;
+
+  const makeOpt = (
+    idx: number,
+    variantName: string,
+    variantCode: string,
+    label: string,
+    days: number,
+    price: number
+  ): FamilyLookupOption => {
+    const optionCode = `FC-${shortTag}-${idx}`;
+    const opt: FamilyLookupOption = {
+      option_code: optionCode,
+      name: `${familyName} ${label}`,
+      variant: variantName,
+      variant_code: variantCode,
+      quota_label: `${days} Hari`,
+      validity_days: days,
+      price,
+      token_confirmation: `tok_${shortTag.toLowerCase()}_${idx}`,
+      description: `Simulasi opsi ${familyName} untuk family_code ${cleanCode}.`,
+      order: idx,
+      point: Math.round(price / 1000),
+    };
+    sandboxFamilyOptionCache.set(optionCode, {
+      ...opt,
+      family_name: familyName,
+    });
+    return opt;
+  };
+
+  const variants: FamilyLookupVariant[] = [
+    {
+      variant_code: v1Code,
+      name: `${familyName} · Reguler`,
+      options: [
+        makeOpt(1, `${familyName} · Reguler`, v1Code, 'Mini 7D', 7, basePrices[0]),
+        makeOpt(2, `${familyName} · Reguler`, v1Code, 'Standard 30D', 30, basePrices[1]),
+      ],
+    },
+    {
+      variant_code: v2Code,
+      name: `${familyName} · Pro`,
+      options: [makeOpt(3, `${familyName} · Pro`, v2Code, 'Max 30D', 30, basePrices[2])],
+    },
+  ];
+
+  return {
+    source: 'sandbox',
+    family_code: cleanCode,
+    family_name: familyName,
+    family_type: /prio|postpaid/i.test(familyName) ? 'POSTPAID' : 'PREPAID',
+    payment_for: /bonus|reward/i.test(familyName) ? 'REDEEM' : 'BUY_PACKAGE',
+    price_currency: /myrewards|poin/i.test(familyName) ? 'Poin' : 'Rp',
+    is_enterprise: isEnterprise,
+    migration_type: migrationType,
+    variants,
+  };
 }
 
 // Live quota state shifted slightly each Sentry poll to demonstrate time-series monitoring

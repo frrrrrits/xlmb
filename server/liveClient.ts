@@ -13,6 +13,9 @@ import { getRuntimeConfig } from './runtimeConfig.ts';
 import type {
   ActivePackage,
   BillingInvoice,
+  FamilyLookupOption,
+  FamilyLookupResponse,
+  FamilyLookupVariant,
   FamilyPlanData,
   QuotaBenefit,
   StoreFamily,
@@ -618,6 +621,10 @@ const liveOptionCache = new Map<string, {
   variant: string;
   price: number;
   family_name: string;
+  family_code?: string;
+  variant_code?: string;
+  is_enterprise?: boolean;
+  migration_type?: string;
   token_confirmation: string;
   payment_for: string;
 }>();
@@ -706,6 +713,153 @@ export async function fetchLiveStoreFamilies(
   });
 }
 
+export async function fetchLiveFamilyByCode(
+  idToken: string,
+  familyCode: string,
+  options?: { isEnterprise?: boolean | null; migrationType?: string | null }
+): Promise<FamilyLookupResponse> {
+  const cleanCode = familyCode.trim();
+  if (!cleanCode) {
+    throw new Error('Family code wajib diisi.');
+  }
+
+  const isEnterpriseList =
+    typeof options?.isEnterprise === 'boolean' ? [options.isEnterprise] : [false, true];
+  const migrationTypeList =
+    options?.migrationType && options.migrationType !== 'AUTO'
+      ? [options.migrationType]
+      : ['NONE', 'PRE_TO_PRIOH', 'PRIOH_TO_PRIO', 'PRIO_TO_PRIOH'];
+
+  let resolvedData: Record<string, unknown> | null = null;
+  let resolvedIe = false;
+  let resolvedMt = 'NONE';
+  let lastStatus = 0;
+
+  for (const mt of migrationTypeList) {
+    if (resolvedData) break;
+    for (const ie of isEnterpriseList) {
+      if (resolvedData) break;
+      const res = await callLiveGateway(
+        'api/v8/xl-stores/options/list',
+        {
+          is_show_tagging_tab: true,
+          is_dedicated_event: true,
+          is_transaction_routine: false,
+          migration_type: mt,
+          package_family_code: cleanCode,
+          is_autobuy: false,
+          is_enterprise: ie,
+          is_pdlp: true,
+          referral_code: '',
+          is_migration: false,
+          lang: 'en',
+        },
+        idToken
+      );
+      lastStatus = res.status;
+      const root = asRecord(res.data);
+      if (!res.ok || root?.status !== 'SUCCESS') {
+        continue;
+      }
+      const data = asRecord(root.data);
+      const pkgFamily = asRecord(data?.package_family);
+      const famName = String(pkgFamily?.name || '').trim();
+      if (data && famName) {
+        resolvedData = data;
+        resolvedIe = ie;
+        resolvedMt = mt;
+      }
+    }
+  }
+
+  if (!resolvedData) {
+    throw new Error(
+      `Gagal memuat paket untuk family_code ${cleanCode} dari upstream (HTTP ${lastStatus || 404}).`
+    );
+  }
+
+  const pkgFamily = asRecord(resolvedData.package_family);
+  const familyName = String(pkgFamily?.name || cleanCode);
+  const familyType = String(pkgFamily?.package_family_type || 'PREPAID');
+  const paymentFor = String(pkgFamily?.payment_for || 'BUY_PACKAGE');
+  const rcBonusType = String(pkgFamily?.rc_bonus_type || '');
+  const priceCurrency: 'Rp' | 'Poin' = rcBonusType === 'MYREWARDS' ? 'Poin' : 'Rp';
+
+  const rawVariants = Array.isArray(resolvedData.package_variants)
+    ? resolvedData.package_variants
+    : [];
+
+  const variants: FamilyLookupVariant[] = rawVariants
+    .map((item) => asRecord(item))
+    .filter((v): v is Record<string, unknown> => Boolean(v))
+    .map((v) => {
+      const variantCode = String(v.package_variant_code || '');
+      const variantName = String(v.name || 'Standard');
+      const rawOpts = Array.isArray(v.package_options) ? v.package_options : [];
+      const mappedOpts: FamilyLookupOption[] = rawOpts
+        .map((o) => asRecord(o))
+        .filter((o): o is Record<string, unknown> => Boolean(o))
+        .map((o, idx) => {
+          const optionCode = String(o.package_option_code || '');
+          const name = String(o.name || 'Opsi');
+          const price = typeof o.price === 'number' ? o.price : 0;
+          const validity = String(o.validity || '30 Hari');
+          const validityDays = typeof o.validity_days === 'number' ? o.validity_days : 30;
+          const tokenConfirmation = String(o.token_confirmation || '');
+          const order = typeof o.order === 'number' ? o.order : idx + 1;
+          const point = typeof o.point === 'number' ? o.point : 0;
+
+          if (optionCode) {
+            liveOptionCache.set(optionCode, {
+              option_code: optionCode,
+              name,
+              variant: variantName,
+              price,
+              family_name: familyName,
+              family_code: cleanCode,
+              variant_code: variantCode,
+              is_enterprise: resolvedIe,
+              migration_type: resolvedMt,
+              token_confirmation: tokenConfirmation,
+              payment_for: paymentFor,
+            });
+          }
+
+          return {
+            option_code: optionCode,
+            name,
+            variant: variantName,
+            variant_code: variantCode,
+            quota_label: validity,
+            validity_days: validityDays,
+            price,
+            token_confirmation: tokenConfirmation,
+            description: String(o.tnc || ''),
+            order,
+            point,
+          };
+        });
+
+      return {
+        variant_code: variantCode,
+        name: variantName,
+        options: mappedOpts,
+      };
+    });
+
+  return {
+    source: 'live',
+    family_code: cleanCode,
+    family_name: familyName,
+    family_type: familyType,
+    payment_for: paymentFor,
+    price_currency: priceCurrency,
+    is_enterprise: resolvedIe,
+    migration_type: resolvedMt,
+    variants,
+  };
+}
+
 async function fetchOptionDetailForPayment(
   optionCode: string,
   idToken: string
@@ -721,17 +875,17 @@ async function fetchOptionDetailForPayment(
     'api/v8/xl-stores/options/detail',
     {
       is_transaction_routine: false,
-      migration_type: 'NONE',
-      package_family_code: '',
+      migration_type: cached?.migration_type || 'NONE',
+      package_family_code: cached?.family_code || '',
       family_role_hub: '',
       is_autobuy: false,
-      is_enterprise: false,
+      is_enterprise: cached?.is_enterprise ?? false,
       is_shareable: false,
       is_migration: false,
       lang: 'en',
       package_option_code: optionCode,
       is_upsell_pdp: false,
-      package_variant_code: '',
+      package_variant_code: cached?.variant_code || '',
     },
     idToken
   );

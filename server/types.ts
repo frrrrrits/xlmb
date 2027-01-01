@@ -78,6 +78,37 @@ export interface StoreSegment {
   description: string;
 }
 
+export interface FamilyCodeEntry {
+  name: string;
+  family_code: string;
+  duplicate_index: number | null;
+  duplicate_total: number;
+}
+
+export interface FamilyLookupOption extends StoreOption {
+  variant_code: string;
+  order: number;
+  point: number;
+}
+
+export interface FamilyLookupVariant {
+  variant_code: string;
+  name: string;
+  options: FamilyLookupOption[];
+}
+
+export interface FamilyLookupResponse {
+  source: 'live' | 'sandbox';
+  family_code: string;
+  family_name: string;
+  family_type: string;
+  payment_for: string;
+  price_currency: 'Rp' | 'Poin';
+  is_enterprise: boolean;
+  migration_type: string;
+  variants: FamilyLookupVariant[];
+}
+
 export interface BillingInvoice {
   invoice_id: string;
   period: string;
